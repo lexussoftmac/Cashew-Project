@@ -24,12 +24,88 @@ class BatchNormClassifier(nn.Module):
 # --- Model and Class Names Loading ---
 @st.cache_resource
 def load_model_and_classes(model_path):
-    checkpoint = torch.load(model_path, map_location=torch.device('cpu'))
-    model_class = checkpoint['model_class']
-    num_classes = checkpoint['num_classes']
-    class_names = checkpoint['class_names']
-    model = model_class(num_classes)
-    model.load_state_dict(checkpoint['model_state_dict'])
+    """
+    Load a checkpoint robustly:
+      - Try the safe weights-only load first.
+      - If it fails due to custom classes, try allowlisting the local BatchNormClassifier.
+      - If still failing, fall back to full unpickling (weights_only=False) with a warning.
+    """
+    # Try weights-only safe load first
+    try:
+        checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=True)
+    except Exception:
+        # Try allowlisting the local BatchNormClassifier for the weights-only unpickler
+        try:
+            with torch.serialization.safe_globals([BatchNormClassifier]):
+                checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=True)
+        except Exception:
+            # Final fallback: full unpickling (may execute arbitrary code) — only if trusted
+            st.warning(
+                "Checkpoint requires full unpickling. Re-loading with weights_only=False — "
+                "only do this if you trust the file source."
+            )
+            checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=False)
+
+    # Extract metadata
+    model_class = checkpoint.get('model_class') if isinstance(checkpoint, dict) else None
+    num_classes = checkpoint.get('num_classes') if isinstance(checkpoint, dict) else None
+    class_names = checkpoint.get('class_names') if isinstance(checkpoint, dict) else None
+
+    # Determine state dict or full model
+    state_dict = None
+    if isinstance(checkpoint, dict):
+        state_dict = checkpoint.get('model_state_dict') or checkpoint.get('state_dict')
+
+    # Resolve model class to an actual callable
+    if isinstance(model_class, str):
+        # Map known saved class names to local classes
+        if model_class.endswith('BatchNormClassifier') or model_class == 'BatchNormClassifier':
+            model_cls = BatchNormClassifier
+        else:
+            st.warning(f"Unknown saved model_class '{model_class}', defaulting to BatchNormClassifier.")
+            model_cls = BatchNormClassifier
+    elif callable(model_class):
+        model_cls = model_class
+    else:
+        # No model_class saved; assume BatchNormClassifier
+        model_cls = BatchNormClassifier
+
+    # Instantiate or recover model
+    model = None
+    if state_dict is not None:
+        if num_classes is None:
+            # Try infer num_classes from state_dict classifier weight shape
+            try:
+                # assume final classifier has weight named something like 'classifier.fc.weight' or 'classifier.2.weight'
+                # fallback to BatchNormClassifier default if inference fails
+                for k, v in state_dict.items():
+                    if k.endswith('.weight') and v.ndim == 2:
+                        out_features = v.shape[0]
+                        num_classes = out_features
+                        break
+            except Exception:
+                pass
+        if num_classes is None:
+            num_classes = getattr(model_cls, '__init__', None) and 2 or 2  # safe default
+        model = model_cls(num_classes)
+        model.load_state_dict(state_dict)
+    else:
+        # checkpoint may itself be a full model object
+        if isinstance(checkpoint, nn.Module):
+            model = checkpoint
+        elif isinstance(checkpoint, dict) and isinstance(checkpoint.get('model'), nn.Module):
+            model = checkpoint['model']
+        else:
+            # As last resort instantiate model_cls with num_classes (default to 2)
+            if num_classes is None:
+                num_classes = 2
+            model = model_cls(num_classes)
+            # If there are weights elsewhere, try loading them
+            if isinstance(checkpoint, dict):
+                sd = checkpoint.get('state_dict') or checkpoint.get('model_state_dict')
+                if sd:
+                    model.load_state_dict(sd)
+
     model.eval()
     return model, class_names
 

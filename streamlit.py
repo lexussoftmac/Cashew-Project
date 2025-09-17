@@ -27,24 +27,50 @@ def load_model_and_classes(model_path):
     """
     Load a checkpoint robustly:
       - Try the safe weights-only load first.
-      - If it fails due to custom classes, try allowlisting the local BatchNormClassifier.
+      - If it fails due to custom classes, attempt to allowlist the local BatchNormClassifier.
       - If still failing, fall back to full unpickling (weights_only=False) with a warning.
     """
-    # Try weights-only safe load first
+    checkpoint = None
+
+    # 1) Try the default safe weights-only load
     try:
         checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=True)
     except Exception:
-        # Try allowlisting the local BatchNormClassifier for the weights-only unpickler
+        # 2) Try to allowlist the local class. Use add_safe_globals if available,
+        #    and also try the safe_globals context manager for compatibility.
         try:
-            with torch.serialization.safe_globals([BatchNormClassifier]):
+            # Prefer persistent allowlist if available
+            if hasattr(torch.serialization, "add_safe_globals"):
+                try:
+                    torch.serialization.add_safe_globals([BatchNormClassifier])
+                except Exception:
+                    # ignore if adding fails for any reason
+                    pass
+
+            # Try a second weights-only load now that we've attempted to allowlist
+            try:
                 checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=True)
+            except Exception:
+                # If a context manager API exists, try it as well (some PyTorch versions)
+                safe_ctx = getattr(torch.serialization, "safe_globals", None)
+                if safe_ctx is not None:
+                    try:
+                        with safe_ctx([BatchNormClassifier]):
+                            checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=True)
+                    except Exception:
+                        checkpoint = None
+                else:
+                    checkpoint = None
         except Exception:
-            # Final fallback: full unpickling (may execute arbitrary code) — only if trusted
-            st.warning(
-                "Checkpoint requires full unpickling. Re-loading with weights_only=False — "
-                "only do this if you trust the file source."
-            )
-            checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=False)
+            checkpoint = None
+
+    # 3) Final fallback: full unpickling (may execute arbitrary code) — only if trusted
+    if checkpoint is None:
+        st.warning(
+            "Checkpoint requires full unpickling. Re-loading with weights_only=False — "
+            "only do this if you trust the file source."
+        )
+        checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=False)
 
     # Extract metadata
     model_class = checkpoint.get('model_class') if isinstance(checkpoint, dict) else None
@@ -76,17 +102,15 @@ def load_model_and_classes(model_path):
         if num_classes is None:
             # Try infer num_classes from state_dict classifier weight shape
             try:
-                # assume final classifier has weight named something like 'classifier.fc.weight' or 'classifier.2.weight'
-                # fallback to BatchNormClassifier default if inference fails
                 for k, v in state_dict.items():
-                    if k.endswith('.weight') and v.ndim == 2:
+                    if k.endswith('.weight') and getattr(v, "ndim", None) == 2:
                         out_features = v.shape[0]
                         num_classes = out_features
                         break
             except Exception:
                 pass
         if num_classes is None:
-            num_classes = getattr(model_cls, '__init__', None) and 2 or 2  # safe default
+            num_classes = 2  # safe default
         model = model_cls(num_classes)
         model.load_state_dict(state_dict)
     else:

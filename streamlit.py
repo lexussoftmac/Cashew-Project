@@ -7,6 +7,23 @@ from PIL import Image
 import os
 from torchvision.models import mobilenet_v3_large
 from classifier_heads import classifier_head_batchnorm
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Inject CSS to hide Streamlit footer and warning/alert boxes
+_hide_streamlit_style = """
+<style>
+/* Hide Streamlit footer (top-right/bottom-right "Created by / Made with Streamlit") */
+footer {visibility: hidden !important;}
+/* Hide Streamlit alert/warning/error boxes rendered in the page */
+div[role="alert"], .stAlert, .stWarning, .stException, .css-1b0w7o2 {display: none !important;}
+/* Hide Streamlit "Made with Streamlit" link if present */
+a[href^="https://streamlit.io"] {display: none !important;}
+</style>
+"""
+st.markdown(_hide_streamlit_style, unsafe_allow_html=True)
 
 class BatchNormClassifier(nn.Module):
     """Architecture 1: BatchNorm + Dropout + Dense Layer"""
@@ -28,14 +45,15 @@ def load_model_and_classes(model_path):
     Load a checkpoint robustly:
       - Try the safe weights-only load first.
       - If it fails due to custom classes, attempt to allowlist the local BatchNormClassifier.
-      - If still failing, fall back to full unpickling (weights_only=False) with a warning.
+      - If still failing, fall back to full unpickling (weights_only=False) but only log the event.
     """
     checkpoint = None
 
     # 1) Try the default safe weights-only load
     try:
         checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=True)
-    except Exception:
+    except Exception as e:
+        logger.info("weights-only load failed, attempting allowlist or fallback: %s", e)
         # 2) Try to allowlist the local class. Use add_safe_globals if available,
         #    and also try the safe_globals context manager for compatibility.
         try:
@@ -57,18 +75,19 @@ def load_model_and_classes(model_path):
                     try:
                         with safe_ctx([BatchNormClassifier]):
                             checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=True)
-                    except Exception:
+                    except Exception as e2:
+                        logger.info("weights-only load with safe_globals failed: %s", e2)
                         checkpoint = None
                 else:
                     checkpoint = None
-        except Exception:
+        except Exception as e3:
+            logger.info("allowlist attempt failed: %s", e3)
             checkpoint = None
 
-    # 3) Final fallback: full unpickling (may execute arbitrary code) — only if trusted
+    # 3) Final fallback: full unpickling (may execute arbitrary code) — log only
     if checkpoint is None:
-        st.warning(
-            "Checkpoint requires full unpickling. Re-loading with weights_only=False — "
-            "only do this if you trust the file source."
+        logger.warning(
+            "Checkpoint requires full unpickling. Re-loading with weights_only=False — ensure you trust the file source."
         )
         checkpoint = torch.load(model_path, map_location=torch.device('cpu'), weights_only=False)
 
@@ -88,7 +107,7 @@ def load_model_and_classes(model_path):
         if model_class.endswith('BatchNormClassifier') or model_class == 'BatchNormClassifier':
             model_cls = BatchNormClassifier
         else:
-            st.warning(f"Unknown saved model_class '{model_class}', defaulting to BatchNormClassifier.")
+            logger.warning("Unknown saved model_class '%s', defaulting to BatchNormClassifier.", model_class)
             model_cls = BatchNormClassifier
     elif callable(model_class):
         model_cls = model_class
@@ -147,7 +166,7 @@ def predict(model, class_names, image):
         output = model(input_tensor)
         probabilities = F.softmax(output, dim=1)[0]
         confidence, predicted = torch.max(probabilities, 0)
-        predicted_class = class_names[predicted.item()]
+        predicted_class = class_names[predicted.item()] if class_names else str(predicted.item())
     return predicted_class, confidence.item(), probabilities
 
 # --- Streamlit UI ---
@@ -159,13 +178,19 @@ if not os.path.exists(model_path):
     st.error(f"Model file not found: {model_path}")
     st.stop()
 
-model, class_names = load_model_and_classes(model_path)
+# Wrap load in try/except to avoid Streamlit showing internal error tracebacks
+try:
+    model, class_names = load_model_and_classes(model_path)
+except Exception as e:
+    logger.exception("Failed to load model: %s", e)
+    st.error("Failed to load model.")
+    st.stop()
 
 uploaded_file = st.file_uploader("Choose a cashew image", type=["jpg", "jpeg", "png"])
 
 if uploaded_file is not None:
     image = Image.open(uploaded_file).convert("RGB")
-    st.image(image, caption="Uploaded Image", use_column_width=True)
+    st.image(image, caption="Uploaded Image", use_container_width=True)
     st.write("\nPredicting...")
     predicted_class, confidence, probabilities = predict(model, class_names, image)
     st.success(f"Predicted Cashew Type: {predicted_class}")
@@ -175,4 +200,5 @@ if uploaded_file is not None:
     top3_indices = torch.topk(probabilities, 3).indices.tolist()
     st.write("Top 3 Predictions:")
     for i, idx in enumerate(top3_indices):
-        st.write(f"{i+1}. {class_names[idx]}: {probabilities[idx].item():.2%}")
+        label = class_names[idx] if class_names else str(idx)
+        st.write(f"{i+1}. {label}: {probabilities[idx].item():.2%}")

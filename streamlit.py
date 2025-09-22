@@ -202,3 +202,19 @@ if uploaded_file is not None:
     for i, idx in enumerate(top3_indices):
         label = class_names[idx] if class_names else str(idx)
         st.write(f"{i+1}. {label}: {probabilities[idx].item():.2%}")
+    
+    # Clear uploader from Streamlit session state and free resources so the upload does not persist in the UI
+    try:
+        if "cashew_upload" in st.session_state:
+            del st.session_state["cashew_upload"]
+    except Exception:
+        pass
+    try:
+        if hasattr(uploaded_file, "close"):
+            uploaded_file.close()
+    except Exception:
+        pass
+    import gc
+    gc.collect()
+    # Optionally force a rerun to immediately remove the uploader UI:
+    # st.experimental_rerun()
